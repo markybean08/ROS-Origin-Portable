@@ -1,2 +1,6 @@
 logs/
 *.log
+/license-server/license.key
+/license-server/licensed.env
+/license-server/data/
+/license-server/licensed

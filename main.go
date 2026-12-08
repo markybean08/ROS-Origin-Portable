@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -12,12 +14,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/sys/windows"
+
+	"ros-origin-portable/internal/license"
+	"ros-origin-portable/internal/update"
 )
 
 //go:embed "splash image.png"
@@ -25,6 +33,8 @@ var splashPNG []byte
 
 const (
 	launcherRoot          = `C:\ObsidianGames\Launcher`
+	launcherVersion       = "1.0.0"
+	shopHint              = "One key unlocks every PC on this shop's router."
 	createNoWindow        = 0x08000000
 	smCXScreen            = 0
 	smCYScreen            = 1
@@ -32,64 +42,81 @@ const (
 	wsSysMenu             = 0x00080000
 	wsMinimizeBox         = 0x00020000
 	wsVisible             = 0x10000000
+	wsChild               = 0x40000000
+	wsClipChildren        = 0x02000000
+	wsDisabled            = 0x08000000
+	wsTabStop             = 0x00010000
+	wsBorder              = 0x00800000
+	bsDefPushButton       = 1
+	bsPushButton          = 0
+	esAutoHScroll         = 0x0080
+	idLaunch              = 1001
+	idActivate            = 1002
+	idKey                 = 1003
+	bnClicked             = 0
 	wsExAppWindow         = 0x00040000
 	wsExWindowEdge        = 0x00000100
 	swShow                = 5
 	wmDestroy             = 0x0002
-	wmSize                = 0x0005
+	wmCommand             = 0x0111
+	wmSetFont             = 0x0030
+	emSetCueBanner        = 0x1501
 	wmPaint               = 0x000F
 	wmClose               = 0x0010
 	wmEraseBkgnd          = 0x0014
-	wmUser                = 0x0400
-	wmSetStatus           = wmUser + 1
-	wmForceClose          = wmUser + 2
+	wmSetStatus           = 0x8001 // WM_APP + 1 (outside the dialog manager's range)
 	dibRGBColors          = 0
 	srcCopy               = 0x00CC0020
 	seeMaskNoCloseProcess = 0x00000040
 	dtLeft                = 0x00000000
 	dtWordBreak           = 0x00000010
 	dtEndEllipsis         = 0x00008000
-	statusBarH            = 48
-	splashStyle           = wsCaption | wsSysMenu | wsMinimizeBox | wsVisible
+	dtNoPrefix            = 0x00000800
+	statusBarH            = 132
+	splashStyle           = wsCaption | wsSysMenu | wsMinimizeBox | wsVisible | wsClipChildren
 )
 
 var (
-	user32               = windows.NewLazySystemDLL("user32.dll")
-	gdi32                = windows.NewLazySystemDLL("gdi32.dll")
-	procCreateWindowExW  = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW   = user32.NewProc("DefWindowProcW")
-	procDestroyWindow    = user32.NewProc("DestroyWindow")
-	procDispatchMessageW = user32.NewProc("DispatchMessageW")
-	procGetClientRect    = user32.NewProc("GetClientRect")
-	procGetMessageW      = user32.NewProc("GetMessageW")
-	procInvalidateRect   = user32.NewProc("InvalidateRect")
-	procLoadCursorW      = user32.NewProc("LoadCursorW")
-	procPeekMessageW     = user32.NewProc("PeekMessageW")
-	procPostMessageW     = user32.NewProc("PostMessageW")
-	procPostQuitMessage  = user32.NewProc("PostQuitMessage")
-	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
-	procShowWindow          = user32.NewProc("ShowWindow")
-	procTranslateMessage    = user32.NewProc("TranslateMessage")
-	procUpdateWindow        = user32.NewProc("UpdateWindow")
-	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
-	procBeginPaint          = user32.NewProc("BeginPaint")
-	procEndPaint            = user32.NewProc("EndPaint")
-	procFillRect            = user32.NewProc("FillRect")
-	procDrawTextW           = user32.NewProc("DrawTextW")
-	procGetDC               = user32.NewProc("GetDC")
-	procReleaseDC           = user32.NewProc("ReleaseDC")
-	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
-	procAdjustWindowRectEx  = user32.NewProc("AdjustWindowRectEx")
-	procBitBlt              = gdi32.NewProc("BitBlt")
-	procCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
-	procCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
-	procDeleteDC            = gdi32.NewProc("DeleteDC")
-	procDeleteObject        = gdi32.NewProc("DeleteObject")
-	procSelectObject        = gdi32.NewProc("SelectObject")
-	procSetBkMode           = gdi32.NewProc("SetBkMode")
-	procSetTextColor        = gdi32.NewProc("SetTextColor")
-	procCreateFontW         = gdi32.NewProc("CreateFontW")
-	procGetStockObject      = gdi32.NewProc("GetStockObject")
+	user32                   = windows.NewLazySystemDLL("user32.dll")
+	gdi32                    = windows.NewLazySystemDLL("gdi32.dll")
+	procCreateWindowExW      = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW       = user32.NewProc("DefWindowProcW")
+	procDestroyWindow        = user32.NewProc("DestroyWindow")
+	procDispatchMessageW     = user32.NewProc("DispatchMessageW")
+	procGetClientRect        = user32.NewProc("GetClientRect")
+	procGetMessageW          = user32.NewProc("GetMessageW")
+	procInvalidateRect       = user32.NewProc("InvalidateRect")
+	procLoadCursorW          = user32.NewProc("LoadCursorW")
+	procEnableWindow         = user32.NewProc("EnableWindow")
+	procGetWindowTextW       = user32.NewProc("GetWindowTextW")
+	procGetWindowTextLengthW = user32.NewProc("GetWindowTextLengthW")
+	procIsDialogMessageW     = user32.NewProc("IsDialogMessageW")
+	procSendMessageW         = user32.NewProc("SendMessageW")
+	procPostMessageW         = user32.NewProc("PostMessageW")
+	procPostQuitMessage      = user32.NewProc("PostQuitMessage")
+	procRegisterClassExW     = user32.NewProc("RegisterClassExW")
+	procShowWindow           = user32.NewProc("ShowWindow")
+	procTranslateMessage     = user32.NewProc("TranslateMessage")
+	procUpdateWindow         = user32.NewProc("UpdateWindow")
+	procGetSystemMetrics     = user32.NewProc("GetSystemMetrics")
+	procBeginPaint           = user32.NewProc("BeginPaint")
+	procEndPaint             = user32.NewProc("EndPaint")
+	procFillRect             = user32.NewProc("FillRect")
+	procDrawTextW            = user32.NewProc("DrawTextW")
+	procGetDC                = user32.NewProc("GetDC")
+	procReleaseDC            = user32.NewProc("ReleaseDC")
+	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
+	procAdjustWindowRectEx   = user32.NewProc("AdjustWindowRectEx")
+	procBitBlt               = gdi32.NewProc("BitBlt")
+	procCreateCompatibleDC   = gdi32.NewProc("CreateCompatibleDC")
+	procCreateDIBSection     = gdi32.NewProc("CreateDIBSection")
+	procDeleteDC             = gdi32.NewProc("DeleteDC")
+	procDeleteObject         = gdi32.NewProc("DeleteObject")
+	procSelectObject         = gdi32.NewProc("SelectObject")
+	procSetBkMode            = gdi32.NewProc("SetBkMode")
+	procSetTextColor         = gdi32.NewProc("SetTextColor")
+	procCreateFontW          = gdi32.NewProc("CreateFontW")
+	procGetStockObject       = gdi32.NewProc("GetStockObject")
 )
 
 type install struct {
@@ -165,15 +192,30 @@ type shellExecuteInfo struct {
 }
 
 type splashState struct {
-	hwnd   windows.HWND
-	status string
-	bmp    windows.Handle
-	bmpW   int32
-	bmpH   int32
-	font   windows.Handle
+	hwnd                  windows.HWND
+	launch, activate, key windows.HWND
+	status                string
+	update                string
+	bmp                   windows.Handle
+	bmpW                  int32
+	bmpH                  int32
+	font                  windows.Handle
 }
 
-var splash = &splashState{status: "Preparing launcher..."}
+// Only the window thread touches splash. Workers publish state under app.mu,
+// then wake the window without passing Go pointers through the message queue.
+var splash = &splashState{status: "Checking license..."}
+var app struct {
+	mu                                     sync.Mutex
+	notifyWindow                           windows.HWND
+	root                                   string
+	view                                   license.View
+	activationReady, activating, showTrial bool
+	launching, launched                    bool
+	progress, licenseError, update         string
+	activate                               chan string
+	launchWork                             sync.WaitGroup
+}
 var logPath string
 
 func main() {
@@ -200,77 +242,102 @@ func main() {
 		return
 	}
 
-	go splashPump()
-	time.Sleep(80 * time.Millisecond)
-	setSplashStatus("Preparing launcher...")
+	app.root = root
+	app.activate = make(chan string, 1)
+	app.view = license.View{State: license.StateFree, Message: "Checking license..."}
+	done := make(chan error, 1)
+	go func() { done <- splashPump() }()
+	if err := <-done; err != nil {
+		logf("ERROR splash: %v", err)
+		messageBox("ROS Origin Portable", err.Error())
+	}
+	// If closed during setup, finish that user-initiated launch. Never wait for
+	// or terminate obs_launcher.exe itself.
+	app.launchWork.Wait()
+}
 
+func prepareAndLaunch(root string) error {
 	game := filepath.Join(root, "RosOrigin")
 	agc := filepath.Join(game, "x64", "alphaguard", "agc.exe")
-	if _, err = os.Stat(agc); err != nil {
-		fail(fmt.Errorf("ROS Origin game is missing at %s: %w", agc, err))
+	if _, err := os.Stat(agc); err != nil {
+		return fmt.Errorf("ROS Origin game is missing at %s: %w", agc, err)
 	}
 	logf("game ok: %s", game)
 
-	if err = os.MkdirAll(filepath.Join(root, "Data", "ObsidianGames"), 0755); err != nil {
-		fail(err)
+	if err := os.MkdirAll(filepath.Join(root, "Data", "ObsidianGames"), 0755); err != nil {
+		return err
 	}
 
 	setSplashStatus("Copying Origin Games Launcher...")
-	if err = seedLauncher(root); err != nil {
-		fail(err)
+	if err := seedLauncher(root); err != nil {
+		return err
 	}
 	logf("launcher folder ready")
 
 	setSplashStatus("Linking C:\\ObsidianGames\\Launcher...")
 	portableLauncher := filepath.Join(root, "Launcher")
-	if err = junction(launcherRoot, portableLauncher); err != nil {
-		fail(err)
+	if err := junction(launcherRoot, portableLauncher); err != nil {
+		return err
 	}
 	logf("junction %s -> %s", launcherRoot, portableLauncher)
 
 	setSplashStatus("Preparing AppData...")
-	app := filepath.Join(os.Getenv("APPDATA"), "ObsidianGames")
-	if err = migrateAndJunction(app, filepath.Join(root, "Data", "ObsidianGames")); err != nil {
-		fail(err)
+	obsidianApp := filepath.Join(os.Getenv("APPDATA"), "ObsidianGames")
+	if err := migrateAndJunction(obsidianApp, filepath.Join(root, "Data", "ObsidianGames")); err != nil {
+		return err
 	}
-	logf("junction %s -> Data\\ObsidianGames", app)
+	logf("junction %s -> Data\\ObsidianGames", obsidianApp)
 
 	secure := filepath.Join(os.Getenv("APPDATA"), "Origin Games", "Origin Games Launcher")
 	localSecure := filepath.Join(os.Getenv("LOCALAPPDATA"), "ROS Origin Portable", "Origin Games Launcher")
-	if err = os.MkdirAll(localSecure, 0755); err != nil {
-		fail(err)
+	if err := os.MkdirAll(localSecure, 0755); err != nil {
+		return err
 	}
-	if err = migrateSecure(secure, localSecure); err != nil {
-		fail(err)
+	if err := migrateSecure(secure, localSecure); err != nil {
+		return err
 	}
 	logf("secure storage -> %s", localSecure)
 
 	setSplashStatus("Updating install paths...")
-	if err = writeInstall(root, game); err != nil {
-		fail(err)
+	if err := writeInstall(root, game); err != nil {
+		return err
 	}
 	version := gameVersion(game)
-	if err = regInstall(game, version); err != nil {
-		fail(err)
+	if err := regInstall(game, version); err != nil {
+		return err
 	}
 	_ = refreshUninstallPaths(game)
 	logf("InstallPath=%s Version=%s", game, version)
 
 	setSplashStatus("Starting Origin Games Launcher...")
 	launcherExe := filepath.Join(launcherRoot, "obs_launcher.exe")
-	if _, err = os.Stat(launcherExe); err != nil {
-		fail(fmt.Errorf("launcher missing at %s: %w", launcherExe, err))
+	if _, err := os.Stat(launcherExe); err != nil {
+		return fmt.Errorf("launcher missing at %s: %w", launcherExe, err)
 	}
 	cmd := hiddenCommand(launcherExe)
 	cmd.Dir = launcherRoot
-	if err = cmd.Start(); err != nil {
-		fail(fmt.Errorf("failed to start obs_launcher.exe: %w", err))
+	if err := startEntitled(cmd); err != nil {
+		return err
 	}
 	logf("started %s pid=%d", launcherExe, cmd.Process.Pid)
+	if err := cmd.Process.Release(); err != nil {
+		logf("release launcher handle: %v", err)
+	}
+	return nil
+}
 
-	time.Sleep(600 * time.Millisecond)
-	closeSplash()
-	logf("done")
+func startEntitled(cmd *exec.Cmd) error {
+	// Setup can take longer than the remaining lease, or a concurrent
+	// heartbeat can revoke it. Check again at the actual process start.
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if !app.view.AllowsPro() {
+		return fmt.Errorf("a current trial or location license is required to launch")
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start obs_launcher.exe: %w", err)
+	}
+	return nil
 }
 
 func seedLauncher(root string) error {
@@ -523,37 +590,225 @@ func logf(format string, args ...any) {
 	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
 }
 
-func fail(err error) {
-	logf("ERROR %v", err)
-	setSplashStatus("Error: " + err.Error())
-	messageBox("ROS Origin Portable", err.Error())
-	closeSplash()
-	os.Exit(1)
-}
-
 func messageBox(title, text string) {
 	windows.MessageBox(0, windows.StringToUTF16Ptr(text), windows.StringToUTF16Ptr(title), windows.MB_OK|windows.MB_ICONERROR)
 }
 
+// Caller holds app.mu so a worker cannot post to a destroyed/reused HWND.
+func notifyLocked() {
+	if app.notifyWindow != 0 {
+		_, _, _ = procPostMessageW.Call(uintptr(app.notifyWindow), wmSetStatus, 0, 0)
+	}
+}
+
 func setSplashStatus(s string) {
-	splash.status = s
-	if splash.hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(uintptr(splash.hwnd), wmSetStatus, 0, 0)
-	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	app.progress = s
+	notifyLocked()
 }
 
-func closeSplash() {
-	if splash.hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(uintptr(splash.hwnd), wmForceClose, 0, 0)
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func splashPump() {
-	if err := createSplashWindow(); err != nil {
-		logf("splash unavailable: %v", err)
+func launchClicked() {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.launching || app.launched || !app.view.AllowsPro() {
+		notifyLocked()
 		return
 	}
+	app.launching = true
+	app.progress = "Preparing launcher..."
+	notifyLocked()
+	app.launchWork.Add(1)
+	go func() {
+		defer app.launchWork.Done()
+		err := prepareAndLaunch(app.root)
+		app.mu.Lock()
+		defer app.mu.Unlock()
+		app.launching = false
+		if err != nil {
+			logf("ERROR launch: %v", err)
+			app.progress = "Launch failed: " + err.Error()
+		} else {
+			app.launched = true
+			app.progress = "Game launched."
+		}
+		notifyLocked()
+	}()
+}
+
+func activateClicked() {
+	length, _, _ := procGetWindowTextLengthW.Call(uintptr(splash.key))
+	buf := make([]uint16, length+1)
+	n, _, _ := procGetWindowTextW.Call(uintptr(splash.key), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	key := strings.TrimSpace(windows.UTF16ToString(buf[:n]))
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if !app.activationReady || app.activating {
+		return
+	}
+	if key == "" {
+		app.licenseError = "Enter a license key to activate."
+	} else {
+		app.activating = true
+		app.licenseError = ""
+		app.activate <- key // Only one activation can be pending.
+	}
+	notifyLocked()
+}
+
+func localFree(message string) {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	app.view = license.View{State: license.StateFree, Message: message}
+	notifyLocked()
+}
+
+// One worker serializes initial sync, activation, heartbeats and cache writes;
+// an older network response cannot overwrite a newer activation.
+func runLicensing(ctx context.Context, endpoint string) {
+	if !license.Configured(endpoint) {
+		localFree(license.OfflineCopy)
+		return
+	}
+	pub, err := license.EmbeddedPublicKey()
+	if err != nil {
+		logf("ERROR licensing: %v", err)
+		localFree("Licensing unavailable: " + err.Error())
+		return
+	}
+	machine, err := license.MachineID()
+	if err != nil {
+		logf("ERROR machine ID: %v", err)
+		localFree("Could not identify this PC for licensing.")
+		return
+	}
+
+	cached := license.ReadToken()
+	saved := cached
+	view := license.View{State: license.StateFree, Message: license.OfflineCopy}
+	var key string
+	var expiry *time.Timer
+	defer func() {
+		if expiry != nil {
+			expiry.Stop()
+		}
+	}()
+	for ctx.Err() == nil {
+		var next license.View
+		if key == "" {
+			next, err = license.Sync(ctx, endpoint, pub, machine, cached, time.Now())
+		} else {
+			next, err = license.Activate(ctx, endpoint, pub, machine, key, time.Now())
+		}
+		var notice string
+		if err != nil {
+			// A mistyped key must not discard a valid trial or paid token.
+			notice = err.Error()
+			logf("license request failed: %v", err)
+		} else {
+			// Sync also returns ShowTrial for an existing server-side trial.
+			// A cached identical receipt means this is not a new trial.
+			next.ShowTrial = next.ShowTrial && next.Token != cached && next.AllowsPro()
+			view, cached = next, next.Token
+			if cached != saved {
+				if e := license.WriteToken(cached); e != nil {
+					logf("ERROR license cache: %v", e)
+					notice = "Could not save the license on this PC."
+				} else {
+					saved = cached
+				}
+			}
+			logf("license state: %s", view.State)
+		}
+		app.mu.Lock()
+		app.view = view
+		app.activationReady = true
+		if key != "" {
+			app.activating = false
+		}
+		app.licenseError = notice
+		app.showTrial = app.showTrial || (err == nil && next.ShowTrial)
+		notifyLocked()
+		app.mu.Unlock()
+
+		if expiry != nil {
+			expiry.Stop()
+		}
+		if view.Pro {
+			// Wake the UI at expiry even if an activation/heartbeat is blocked
+			// on the network. The click handler checks wall-clock expiry too.
+			expiry = time.AfterFunc(time.Until(time.Unix(view.Expires, 0)), func() {
+				app.mu.Lock()
+				defer app.mu.Unlock()
+				notifyLocked()
+			})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case key = <-app.activate:
+		case <-nextHeartbeat(pub, view):
+			key = ""
+		}
+	}
+}
+
+func nextHeartbeat(pub ed25519.PublicKey, view license.View) <-chan time.Time {
+	if view.State != license.StateLicensed || !view.AllowsPro() {
+		return nil
+	}
+	claims, err := license.Verify(pub, view.Token)
+	if err != nil {
+		return nil
+	}
+	delay := time.Until(time.Unix(claims.Issued, 0).Add(24 * time.Hour))
+	if delay <= 0 {
+		// Sync kept an old but valid cached receipt (e.g. network offline).
+		// Retry without spinning or extending the signed expiry.
+		delay = 15 * time.Minute
+	}
+	return time.After(delay)
+}
+
+func pollUpdates(ctx context.Context, endpoint string) {
+	if !license.Configured(endpoint) {
+		return
+	}
+	for {
+		status, err := update.Check(nil, endpoint+"/api/updates/latest.json", launcherVersion)
+		if err != nil {
+			logf("update check: %v", err)
+		} else {
+			app.mu.Lock()
+			app.update = ""
+			if status.Phase == "available" {
+				app.update = status.Message
+			}
+			notifyLocked()
+			app.mu.Unlock()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(6 * time.Hour):
+		}
+	}
+}
+
+func splashPump() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := createSplashWindow(); err != nil {
+		return err
+	}
+	app.mu.Lock()
+	app.notifyWindow = splash.hwnd
+	app.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endpoint := license.Endpoint()
+	go runLicensing(ctx, endpoint)
+	go pollUpdates(ctx, endpoint)
 	var msg struct {
 		Hwnd    windows.HWND
 		Message uint32
@@ -561,11 +816,18 @@ func splashPump() {
 		LParam  uintptr
 		Time    uint32
 		Pt      struct{ X, Y int32 }
+		Private uint32
 	}
 	for {
-		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-		if int32(r) <= 0 {
-			break
+		r, _, e := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(r) == -1 {
+			return fmt.Errorf("GetMessage: %v", e)
+		}
+		if r == 0 {
+			return nil
+		}
+		if handled, _, _ := procIsDialogMessageW.Call(uintptr(splash.hwnd), uintptr(unsafe.Pointer(&msg))); handled != 0 {
+			continue
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
@@ -626,7 +888,8 @@ func createSplashWindow() error {
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	client := rect{Left: 0, Top: 0, Right: int32(w), Bottom: int32(h + statusBarH)}
+	clientW := max(w, 500)
+	client := rect{Left: 0, Top: 0, Right: int32(clientW), Bottom: int32(h + statusBarH)}
 	_, _, _ = procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&client)), splashStyle, 0, wsExAppWindow|wsExWindowEdge)
 	winW := client.Right - client.Left
 	winH := client.Bottom - client.Top
@@ -647,21 +910,98 @@ func createSplashWindow() error {
 	splash.hwnd = windows.HWND(hwnd)
 	font, _, _ := procCreateFontW.Call(16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Segoe UI"))))
 	splash.font = windows.Handle(font)
+	control := func(class, text string, style, id uintptr, x, y, width, height int) (windows.HWND, error) {
+		handle, _, e := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(class))),
+			uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(text))), wsChild|wsVisible|wsTabStop|style,
+			uintptr(x), uintptr(y), uintptr(width), uintptr(height), hwnd, id, uintptr(instance), 0)
+		if handle == 0 {
+			return 0, fmt.Errorf("create %s control: %v", class, e)
+		}
+		if font != 0 {
+			procSendMessageW.Call(handle, wmSetFont, font, 1)
+		}
+		return windows.HWND(handle), nil
+	}
+	if splash.key, err = control("EDIT", "", wsBorder|esAutoHScroll, idKey, 12, h+65, clientW-132, 26); err == nil {
+		procSendMessageW.Call(uintptr(splash.key), emSetCueBanner, 1, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("License key"))))
+		splash.activate, err = control("BUTTON", "Activate", wsDisabled|bsPushButton, idActivate, clientW-112, h+65, 100, 26)
+	}
+	if err == nil {
+		splash.launch, err = control("BUTTON", "Launch Game", wsDisabled|bsDefPushButton, idLaunch, clientW-132, h+96, 120, 29)
+	}
+	if err != nil {
+		procDestroyWindow.Call(hwnd)
+		return err
+	}
 	_, _, _ = procShowWindow.Call(hwnd, swShow)
 	_, _, _ = procUpdateWindow.Call(hwnd)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	return nil
 }
 
+func refreshSplash() {
+	app.mu.Lock()
+	view := app.view
+	allow := view.AllowsPro()
+	if view.Pro && !allow {
+		view = license.ViewFromClaims(license.Claims{State: view.State, Expires: view.Expires}, time.Now())
+	}
+	launch := allow && !app.launching && !app.launched
+	activate := app.activationReady && !app.activating
+	trial := app.showTrial && allow && view.State == license.StateTrialActive
+	app.showTrial = false
+	status := []string{}
+	if app.activating {
+		status = append(status, "Activating...")
+	} else if app.licenseError != "" {
+		status = append(status, app.licenseError)
+	}
+	if app.progress != "" {
+		status = append(status, app.progress)
+	}
+	status = append(status, view.Message)
+	splash.status = strings.Join(status, "  ")
+	splash.update = app.update
+	app.mu.Unlock()
+
+	enable := func(hwnd windows.HWND, on bool) {
+		var flag uintptr
+		if on {
+			flag = 1
+		}
+		procEnableWindow.Call(uintptr(hwnd), flag)
+	}
+	enable(splash.launch, launch)
+	enable(splash.activate, activate)
+	procInvalidateRect.Call(uintptr(splash.hwnd), 0, 0)
+	if trial {
+		windows.MessageBox(splash.hwnd, windows.StringToUTF16Ptr("Your 5-day Pro trial has started. You can now launch the game."),
+			windows.StringToUTF16Ptr("ROS Origin Portable"), windows.MB_OK|windows.MB_ICONINFORMATION)
+	}
+}
+
 func splashWndProc(hwnd windows.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
-	case wmSetStatus:
-		_, _, _ = procInvalidateRect.Call(uintptr(hwnd), 0, 1)
+	case wmCommand:
+		if uint16(wParam>>16) == bnClicked {
+			switch uint16(wParam) {
+			case idLaunch:
+				launchClicked()
+			case idActivate:
+				activateClicked()
+			}
+		}
 		return 0
-	case wmForceClose, wmClose:
+	case wmSetStatus:
+		refreshSplash()
+		return 0
+	case wmClose:
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return 0
 	case wmDestroy:
+		app.mu.Lock()
+		app.notifyWindow = 0
+		app.mu.Unlock()
 		if splash.bmp != 0 {
 			_, _, _ = procDeleteObject.Call(uintptr(splash.bmp))
 			splash.bmp = 0
@@ -679,7 +1019,7 @@ func splashWndProc(hwnd windows.HWND, msg uint32, wParam, lParam uintptr) uintpt
 		var ps paintStruct
 		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		if hdc != 0 {
-			paintSplash(windows.Handle(hdc))
+			paintSplash(hwnd, windows.Handle(hdc))
 			_, _, _ = procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		}
 		return 0
@@ -688,9 +1028,9 @@ func splashWndProc(hwnd windows.HWND, msg uint32, wParam, lParam uintptr) uintpt
 	return r
 }
 
-func paintSplash(hdc windows.Handle) {
+func paintSplash(hwnd windows.HWND, hdc windows.Handle) {
 	var rc rect
-	_, _, _ = procGetClientRect.Call(uintptr(splash.hwnd), uintptr(unsafe.Pointer(&rc)))
+	_, _, _ = procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
 	brush, _, _ := procGetStockObject.Call(4) // BLACK_BRUSH
 	_, _, _ = procFillRect.Call(uintptr(hdc), uintptr(unsafe.Pointer(&rc)), brush)
 
@@ -707,20 +1047,23 @@ func paintSplash(hdc windows.Handle) {
 		_, _, _ = procDeleteDC.Call(memDC)
 	}
 
-	statusRect := rect{Left: 12, Top: splash.bmpH + 8, Right: clientW - 12, Bottom: rc.Bottom - 6}
 	_, _, _ = procSetBkMode.Call(uintptr(hdc), 1) // TRANSPARENT
 	_, _, _ = procSetTextColor.Call(uintptr(hdc), 0x00E0E0E0)
 	if splash.font != 0 {
 		_, _, _ = procSelectObject.Call(uintptr(hdc), uintptr(splash.font))
 	}
-	text, _ := windows.UTF16PtrFromString(splash.status)
-	_, _, _ = procDrawTextW.Call(
-		uintptr(hdc),
-		uintptr(unsafe.Pointer(text)),
-		uintptr(^uint32(0)),
-		uintptr(unsafe.Pointer(&statusRect)),
-		dtLeft|dtWordBreak|dtEndEllipsis,
-	)
+	draw := func(s string, top, bottom, right int32) {
+		text, err := windows.UTF16PtrFromString(s)
+		if err != nil || s == "" {
+			return
+		}
+		r := rect{Left: 12, Top: splash.bmpH + top, Right: right, Bottom: splash.bmpH + bottom}
+		procDrawTextW.Call(uintptr(hdc), uintptr(unsafe.Pointer(text)), uintptr(^uint32(0)), uintptr(unsafe.Pointer(&r)),
+			dtLeft|dtWordBreak|dtEndEllipsis|dtNoPrefix)
+	}
+	draw(splash.status, 4, 43, clientW-12)
+	draw(splash.update, 44, 64, clientW-12)
+	draw(shopHint, 98, statusBarH, clientW-140)
 }
 
 func rgbaToHBITMAP(img *image.RGBA) (windows.Handle, error) {

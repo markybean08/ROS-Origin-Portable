@@ -1,0 +1,18 @@
+[Unit]
+Description=ROS Origin Portable license server
+After=network.target
+
+[Service]
+Type=simple
+User=rosorigin
+WorkingDirectory=/opt/rosorigin-license
+EnvironmentFile=/etc/rosorigin/licensed.env
+Environment=LICENSE_DB=/var/lib/rosorigin/licenses.db
+Environment=LICENSE_KEY_FILE=/etc/rosorigin/license.key
+Environment=UPDATES_FILE=/var/lib/rosorigin/updates/latest.json
+Environment=LICENSE_ADDR=127.0.0.1:8096
+ExecStart=/opt/rosorigin-license/licensed
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
