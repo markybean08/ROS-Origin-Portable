@@ -313,7 +313,9 @@ func prepareAndLaunch(root string) error {
 	if _, err := os.Stat(launcherExe); err != nil {
 		return fmt.Errorf("launcher missing at %s: %w", launcherExe, err)
 	}
-	cmd := hiddenCommand(launcherExe)
+	// Must be a normal GUI start. hiddenCommand's CREATE_NO_WINDOW hides the
+	// Flutter launcher so users see "Game launched" with no visible window.
+	cmd := exec.Command(launcherExe)
 	cmd.Dir = launcherRoot
 	if err := startEntitled(cmd); err != nil {
 		return err
@@ -622,16 +624,23 @@ func launchClicked() {
 		defer app.launchWork.Done()
 		err := prepareAndLaunch(app.root)
 		app.mu.Lock()
-		defer app.mu.Unlock()
 		app.launching = false
 		if err != nil {
 			logf("ERROR launch: %v", err)
 			app.progress = "Launch failed: " + err.Error()
-		} else {
-			app.launched = true
-			app.progress = "Game launched."
+			notifyLocked()
+			app.mu.Unlock()
+			return
 		}
+		app.launched = true
+		app.progress = "Game launched."
+		hwnd := app.notifyWindow
 		notifyLocked()
+		app.mu.Unlock()
+		// Close the portable window so Origin Games Launcher is visible.
+		if hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
+		}
 	}()
 }
 

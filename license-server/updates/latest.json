@@ -1,4 +1,4 @@
 {
-  "version": "1.1",
-  "notes": "Support Windows Server LBFO/NIC team adapters (e.g. SVENGAME) for shop-router licensing."
+  "version": "1.2",
+  "notes": "Start Origin Games Launcher as a visible GUI window and close the portable splash after launch."
 }
