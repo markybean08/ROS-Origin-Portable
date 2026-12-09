@@ -686,6 +686,13 @@ func runLicensing(ctx context.Context, endpoint string) {
 	cached := license.ReadToken()
 	saved := cached
 	view := license.View{State: license.StateFree, Message: license.OfflineCopy}
+	// Auto-launch only when Pro was already valid before this process started.
+	// A brand-new trial or key activation stays manual until the next startup.
+	hadProAtStart := false
+	if claims, e := license.Verify(pub, cached); e == nil && claims.MachineID == machine {
+		hadProAtStart = license.ViewFromClaims(claims, time.Now()).AllowsPro()
+	}
+	autoLaunchChecked := false
 	var key string
 	var expiry *time.Timer
 	defer func() {
@@ -730,6 +737,14 @@ func runLicensing(ctx context.Context, endpoint string) {
 		app.showTrial = app.showTrial || (err == nil && next.ShowTrial)
 		notifyLocked()
 		app.mu.Unlock()
+
+		if !autoLaunchChecked {
+			autoLaunchChecked = true
+			if err == nil && view.AllowsPro() && hadProAtStart {
+				logf("auto-launch: existing Pro entitlement")
+				launchClicked()
+			}
+		}
 
 		if expiry != nil {
 			expiry.Stop()
@@ -975,7 +990,7 @@ func refreshSplash() {
 	enable(splash.activate, activate)
 	procInvalidateRect.Call(uintptr(splash.hwnd), 0, 0)
 	if trial {
-		windows.MessageBox(splash.hwnd, windows.StringToUTF16Ptr("Your 5-day Pro trial has started. You can now launch the game."),
+		windows.MessageBox(splash.hwnd, windows.StringToUTF16Ptr("Your 5-day Pro trial has started. Click Launch Game now. On the next startup it will launch automatically."),
 			windows.StringToUTF16Ptr("ROS Origin Portable"), windows.MB_OK|windows.MB_ICONINFORMATION)
 	}
 }
