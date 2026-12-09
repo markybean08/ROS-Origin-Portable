@@ -686,13 +686,7 @@ func runLicensing(ctx context.Context, endpoint string) {
 	cached := license.ReadToken()
 	saved := cached
 	view := license.View{State: license.StateFree, Message: license.OfflineCopy}
-	// Auto-launch only when Pro was already valid before this process started.
-	// A brand-new trial or key activation stays manual until the next startup.
-	hadProAtStart := false
-	if claims, e := license.Verify(pub, cached); e == nil && claims.MachineID == machine {
-		hadProAtStart = license.ViewFromClaims(claims, time.Now()).AllowsPro()
-	}
-	autoLaunchChecked := false
+	autoLaunched := false
 	var key string
 	var expiry *time.Timer
 	defer func() {
@@ -738,12 +732,13 @@ func runLicensing(ctx context.Context, endpoint string) {
 		notifyLocked()
 		app.mu.Unlock()
 
-		if !autoLaunchChecked {
-			autoLaunchChecked = true
-			if err == nil && view.AllowsPro() && hadProAtStart {
-				logf("auto-launch: existing Pro entitlement")
-				launchClicked()
-			}
+		// Auto-launch once Pro is active: existing trial/license, paid key
+		// activation, or another PC joining an already-activated shop LAN.
+		// Only a brand-new trial (ShowTrial) stays manual for this session.
+		if !autoLaunched && err == nil && view.AllowsPro() && !next.ShowTrial {
+			autoLaunched = true
+			logf("auto-launch: %s", view.State)
+			launchClicked()
 		}
 
 		if expiry != nil {
