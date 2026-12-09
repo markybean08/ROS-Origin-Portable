@@ -32,9 +32,8 @@ import (
 var splashPNG []byte
 
 const (
-	launcherRoot          = `C:\ObsidianGames\Launcher`
-	launcherVersion       = "1.0.0"
-	shopHint              = "One key unlocks every PC on this shop's router."
+	launcherRoot = `C:\ObsidianGames\Launcher`
+	shopHint     = "One key unlocks every PC on this shop's router."
 	createNoWindow        = 0x08000000
 	smCXScreen            = 0
 	smCYScreen            = 1
@@ -230,7 +229,7 @@ func main() {
 	root := filepath.Dir(exe)
 	logPath = filepath.Join(root, "logs", "wrapper.log")
 	_ = os.MkdirAll(filepath.Dir(logPath), 0755)
-	logf("starting exe=%s", exe)
+	logf("starting v%s exe=%s", Version, exe)
 
 	if !hasArg("--elevated") && !isElevated() {
 		logf("requesting elevation")
@@ -785,7 +784,7 @@ func pollUpdates(ctx context.Context, endpoint string) {
 		return
 	}
 	for {
-		status, err := update.Check(nil, endpoint+"/api/updates/latest.json", launcherVersion)
+		status, err := update.Check(nil, endpoint+"/api/updates/latest.json", Version)
 		if err != nil {
 			logf("update check: %v", err)
 		} else {
@@ -905,7 +904,7 @@ func createSplashWindow() error {
 	winH := client.Bottom - client.Top
 	x := (int32(sx) - winW) / 2
 	y := (int32(sy) - winH) / 2
-	title, _ := windows.UTF16PtrFromString("ROS Origin Portable")
+	title, _ := windows.UTF16PtrFromString("ROS Origin Portable " + Version)
 	hwnd, _, err2 := procCreateWindowExW.Call(
 		wsExAppWindow|wsExWindowEdge,
 		uintptr(unsafe.Pointer(className)),
