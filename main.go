@@ -326,7 +326,11 @@ func prepareAndLaunch(root string) error {
 	if !ok {
 		return fmt.Errorf("a current trial or location license is required to launch")
 	}
-	debugf("entitlement ok state=%s; starting launcher via ShellExecute", state)
+	if missing := missingVCRuntimeDLLs(); len(missing) > 0 {
+		debugf("missing VC++ runtime DLLs: %v", missing)
+		return fmt.Errorf("Microsoft Visual C++ Redistributable (x64) is required (missing %s). Install vc_redist.x64.exe on this PC's Windows image, then try Launch Game again", strings.Join(missing, ", "))
+	}
+	debugf("entitlement ok state=%s; VC++ runtime ok; starting launcher via ShellExecute", state)
 
 	pid, err := startLauncherVisible(launcherExe, launcherRoot)
 	if err != nil {
@@ -342,7 +346,8 @@ func prepareAndLaunch(root string) error {
 		wins := countWindowsForPid(pid)
 		debugf("post-start watch[%d] pid=%d alive=%v windows=%d", i, pid, alive, wins)
 		if !alive {
-			return fmt.Errorf("obs_launcher.exe exited right after start (pid %d). See logs\\debug-latest.txt", pid)
+			hint := launchFailureHint()
+			return fmt.Errorf("obs_launcher.exe exited right after start (pid %d). %s See logs\\debug-latest.txt", pid, hint)
 		}
 		if wins > 0 {
 			sawWindow = true
@@ -350,11 +355,34 @@ func prepareAndLaunch(root string) error {
 		}
 	}
 	if !sawWindow {
+		hint := launchFailureHint()
 		logf("launcher pid=%d alive but no window after wait; see logs\\debug-latest.txt", pid)
-		return fmt.Errorf("obs_launcher.exe started (pid %d) but no window appeared. See logs\\debug-latest.txt", pid)
+		return fmt.Errorf("obs_launcher.exe started (pid %d) but no window appeared. %s See logs\\debug-latest.txt", pid, hint)
 	}
 	debugf("launcher window detected for pid=%d", pid)
 	return nil
+}
+
+func missingVCRuntimeDLLs() []string {
+	required := []string{
+		`C:\Windows\System32\vcruntime140.dll`,
+		`C:\Windows\System32\vcruntime140_1.dll`,
+		`C:\Windows\System32\msvcp140.dll`,
+	}
+	var missing []string
+	for _, p := range required {
+		if _, err := os.Stat(p); err != nil {
+			missing = append(missing, filepath.Base(p))
+		}
+	}
+	return missing
+}
+
+func launchFailureHint() string {
+	if missing := missingVCRuntimeDLLs(); len(missing) > 0 {
+		return "Usually missing Visual C++ x64 runtime (" + strings.Join(missing, ", ") + ")."
+	}
+	return "If Windows showed a missing DLL (for example VCRUNTIME140.dll), install Microsoft Visual C++ Redistributable x64 on this PC."
 }
 
 func startLauncherVisible(exe, dir string) (uint32, error) {

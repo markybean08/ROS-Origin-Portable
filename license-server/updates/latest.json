@@ -1,4 +1,4 @@
 {
-  "version": "1.3",
-  "notes": "Add launch debug logs and verify Origin Games Launcher stays alive with a visible window before closing splash."
+  "version": "1.4",
+  "notes": "Detect missing Visual C++ x64 runtime (VCRUNTIME140.dll) before launching Origin Games Launcher."
 }
