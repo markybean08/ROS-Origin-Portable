@@ -16,17 +16,31 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Resolve the physical default gateway and its MAC in one PowerShell pass.
-// Get-NetAdapter -Physical excludes virtual NICs even when a VPN installs its
-// own default route. Prefer Get-NetNeighbor (and a quick ping) before falling
-// back to SendARP, because cold PowerShell starts on diskless PCs can be slow.
+// Resolve the default gateway and its MAC in one PowerShell pass.
+// Prefer physical Ethernet/Wi-Fi NICs, and also accept Windows LBFO team
+// NICs (Microsoft Network Adapter Multiplexor Driver) used on Server shops.
+// Still exclude VPN/Hyper-V/virtual adapters. Prefer Get-NetNeighbor (and a
+// quick ping) before falling back to SendARP.
 const physicalRoute = `
 $ErrorActionPreference='Stop'
+$exclude='(?i)radmin|zerotier|hamachi|tailscale|openvpn|wireguard|hyper-v|vmware|virtualbox|vEthernet|\b(tap|tun|vpn)\b'
 $adapters=@{}
-Get-NetAdapter -Physical | Where-Object {
- $_.Status -eq 'Up' -and $_.InterfaceType -in 6,71 -and
- ($_.Name+' '+$_.InterfaceDescription) -notmatch '(?i)radmin|zerotier|hamachi|tailscale|openvpn|wireguard|hyper-v|vmware|virtualbox|vEthernet|\b(tap|tun|vpn)\b'
-} | ForEach-Object { $adapters[[int]$_.InterfaceIndex]=$_ }
+function Add-Adapter($a) {
+ if ($a -and $a.Status -eq 'Up' -and [int]$a.InterfaceType -in 6,71 -and
+  (($a.Name+' '+$a.InterfaceDescription) -notmatch $exclude)) {
+  $adapters[[int]$a.InterfaceIndex]=$a
+ }
+}
+Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { Add-Adapter $_ }
+# LBFO / NIC team interfaces own the default route on many Server 2022 hosts.
+Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+ $_.InterfaceDescription -match '(?i)Network Adapter Multiplexor|\bLBFO\b|\bTeam\b'
+} | ForEach-Object { Add-Adapter $_ }
+if (Get-Command Get-NetLbfoTeamTeamNic -ErrorAction SilentlyContinue) {
+ Get-NetLbfoTeamTeamNic -ErrorAction SilentlyContinue | ForEach-Object {
+  Add-Adapter (Get-NetAdapter -Name $_.Name -ErrorAction SilentlyContinue)
+ }
+}
 $r=Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore |
  Where-Object { $adapters.ContainsKey([int]$_.InterfaceIndex) -and $_.NextHop -ne '0.0.0.0' } |
  Sort-Object @{Expression={[int]$_.RouteMetric+[int]$_.InterfaceMetric}},InterfaceIndex | Select-Object -First 1
