@@ -215,7 +215,6 @@ var app struct {
 	activate                               chan string
 	launchWork                             sync.WaitGroup
 }
-var logPath string
 
 func main() {
 	exe, err := os.Executable()
@@ -227,9 +226,9 @@ func main() {
 		os.Exit(1)
 	}
 	root := filepath.Dir(exe)
-	logPath = filepath.Join(root, "logs", "wrapper.log")
-	_ = os.MkdirAll(filepath.Dir(logPath), 0755)
-	logf("starting v%s exe=%s", Version, exe)
+	initLogger(root)
+	logf("starting v%s exe=%s elevated=%v session=%s", Version, exe, isElevated(), logSession)
+	debugf("args=%v cwd=%s APPDATA=%s LOCALAPPDATA=%s USERNAME=%s", os.Args, mustGetwd(), os.Getenv("APPDATA"), os.Getenv("LOCALAPPDATA"), os.Getenv("USERNAME"))
 
 	if !hasArg("--elevated") && !isElevated() {
 		logf("requesting elevation")
@@ -310,35 +309,138 @@ func prepareAndLaunch(root string) error {
 
 	setSplashStatus("Starting Origin Games Launcher...")
 	launcherExe := filepath.Join(launcherRoot, "obs_launcher.exe")
-	if _, err := os.Stat(launcherExe); err != nil {
+	info, err := os.Stat(launcherExe)
+	if err != nil {
 		return fmt.Errorf("launcher missing at %s: %w", launcherExe, err)
 	}
-	// Must be a normal GUI start. hiddenCommand's CREATE_NO_WINDOW hides the
-	// Flutter launcher so users see "Game launched" with no visible window.
-	cmd := exec.Command(launcherExe)
-	cmd.Dir = launcherRoot
-	if err := startEntitled(cmd); err != nil {
+	target, _ := filepath.EvalSymlinks(launcherExe)
+	debugf("launcher exe=%s size=%d target=%s dir=%s", launcherExe, info.Size(), target, launcherRoot)
+	if resolved, e := os.Readlink(launcherRoot); e == nil {
+		debugf("launcherRoot reparse -> %s", resolved)
+	}
+
+	app.mu.Lock()
+	ok := app.view.AllowsPro()
+	state := app.view.State
+	app.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("a current trial or location license is required to launch")
+	}
+	debugf("entitlement ok state=%s; starting launcher via ShellExecute", state)
+
+	pid, err := startLauncherVisible(launcherExe, launcherRoot)
+	if err != nil {
 		return err
 	}
-	logf("started %s pid=%d", launcherExe, cmd.Process.Pid)
-	if err := cmd.Process.Release(); err != nil {
-		logf("release launcher handle: %v", err)
+	logf("started %s pid=%d", launcherExe, pid)
+
+	// Confirm the GUI process stays up and creates a window before we close splash.
+	var sawWindow bool
+	for i := 0; i < 15; i++ {
+		time.Sleep(400 * time.Millisecond)
+		alive := processAlive(pid)
+		wins := countWindowsForPid(pid)
+		debugf("post-start watch[%d] pid=%d alive=%v windows=%d", i, pid, alive, wins)
+		if !alive {
+			return fmt.Errorf("obs_launcher.exe exited right after start (pid %d). See logs\\debug-latest.txt", pid)
+		}
+		if wins > 0 {
+			sawWindow = true
+			break
+		}
 	}
+	if !sawWindow {
+		logf("launcher pid=%d alive but no window after wait; see logs\\debug-latest.txt", pid)
+		return fmt.Errorf("obs_launcher.exe started (pid %d) but no window appeared. See logs\\debug-latest.txt", pid)
+	}
+	debugf("launcher window detected for pid=%d", pid)
 	return nil
 }
 
-func startEntitled(cmd *exec.Cmd) error {
-	// Setup can take longer than the remaining lease, or a concurrent
-	// heartbeat can revoke it. Check again at the actual process start.
-	app.mu.Lock()
-	defer app.mu.Unlock()
-	if !app.view.AllowsPro() {
-		return fmt.Errorf("a current trial or location license is required to launch")
+func startLauncherVisible(exe, dir string) (uint32, error) {
+	verb, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return 0, err
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start obs_launcher.exe: %w", err)
+	file, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	directory, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, err
+	}
+	info := shellExecuteInfo{
+		Mask:      seeMaskNoCloseProcess,
+		Verb:      verb,
+		File:      file,
+		Directory: directory,
+		Show:      swShow,
+	}
+	info.Size = uint32(unsafe.Sizeof(info))
+	shell32 := windows.NewLazySystemDLL("shell32.dll")
+	r1, _, e1 := shell32.NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
+	if r1 == 0 {
+		if e1 != nil {
+			return 0, fmt.Errorf("ShellExecuteEx open failed: %w", e1)
+		}
+		return 0, fmt.Errorf("ShellExecuteEx open failed")
+	}
+	if info.Process == 0 {
+		return 0, fmt.Errorf("ShellExecuteEx returned no process handle")
+	}
+	defer windows.CloseHandle(info.Process)
+	pid, err := windows.GetProcessId(info.Process)
+	if err != nil {
+		return 0, fmt.Errorf("GetProcessId: %w", err)
+	}
+	return pid, nil
+}
+
+func processAlive(pid uint32) bool {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return false
+	}
+	return code == 259 // STILL_ACTIVE
+}
+
+func countWindowsForPid(pid uint32) int {
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	enumWindows := user32.NewProc("EnumWindows")
+	getWindowThreadProcessId := user32.NewProc("GetWindowThreadProcessId")
+	isWindowVisible := user32.NewProc("IsWindowVisible")
+	getWindow := user32.NewProc("GetWindow")
+	const gwOwner = 4
+	count := 0
+	cb := windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
+		var winPid uint32
+		getWindowThreadProcessId.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&winPid)))
+		if winPid != pid {
+			return 1
+		}
+		vis, _, _ := isWindowVisible.Call(uintptr(hwnd))
+		owner, _, _ := getWindow.Call(uintptr(hwnd), gwOwner)
+		if vis != 0 && owner == 0 {
+			count++
+		}
+		return 1
+	})
+	enumWindows.Call(cb, 0)
+	return count
+}
+
+func mustGetwd() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return err.Error()
+	}
+	return wd
 }
 
 func seedLauncher(root string) error {
@@ -578,19 +680,6 @@ func hasArg(want string) bool {
 	return false
 }
 
-func logf(format string, args ...any) {
-	if logPath == "" {
-		return
-	}
-	_ = os.MkdirAll(filepath.Dir(logPath), 0755)
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
-}
-
 func messageBox(title, text string) {
 	windows.MessageBox(0, windows.StringToUTF16Ptr(text), windows.StringToUTF16Ptr(title), windows.MB_OK|windows.MB_ICONERROR)
 }
@@ -627,6 +716,8 @@ func launchClicked() {
 		app.launching = false
 		if err != nil {
 			logf("ERROR launch: %v", err)
+			debugf("launch failed; debug log=%s", debugPath)
+			app.launched = false
 			app.progress = "Launch failed: " + err.Error()
 			notifyLocked()
 			app.mu.Unlock()
@@ -637,6 +728,7 @@ func launchClicked() {
 		hwnd := app.notifyWindow
 		notifyLocked()
 		app.mu.Unlock()
+		debugf("launch ok; closing splash; debug log=%s", debugPath)
 		// Close the portable window so Origin Games Launcher is visible.
 		if hwnd != 0 {
 			_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
