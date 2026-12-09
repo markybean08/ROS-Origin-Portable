@@ -968,13 +968,15 @@ func refreshSplash() {
 	status := []string{}
 	if app.activating {
 		status = append(status, "Activating...")
-	} else if app.licenseError != "" {
+	} else if app.licenseError != "" && app.licenseError != view.Message {
 		status = append(status, app.licenseError)
 	}
 	if app.progress != "" {
 		status = append(status, app.progress)
 	}
-	status = append(status, view.Message)
+	if view.Message != "" {
+		status = append(status, view.Message)
+	}
 	splash.status = strings.Join(status, "  ")
 	splash.update = app.update
 	app.mu.Unlock()
